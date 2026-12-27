@@ -10504,10 +10504,12 @@ func TestJetStreamOrderedConsumerSlowConsumer(t *testing.T) {
 				t.Run(sub.name, func(t *testing.T) {
 					withJSServerInstance(t, func(t *testing.T, _ *nats.Conn, inst *testservice.Instance) {
 						_, js := oscStream(t, inst, nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {}))
-						publishOSCSized(t, js, total, msgSize)
-
 						sub, next := sub.subscribe(t, js)
 						defer sub.Unsubscribe()
+
+						// Set the pending limits before publishing. Lowering a limit
+						// doesn't remove messages already queued by the subscriber.
+						publishOSCSized(t, js, total, msgSize)
 						waitForDrops(t, sub)
 
 						// Reads stream sequences from through to, inclusive.

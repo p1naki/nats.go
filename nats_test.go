@@ -2452,6 +2452,21 @@ func TestStreamStateNumDeletedOverflow(t *testing.T) {
 	}
 }
 
+func TestUnsubscribeAfterConcurrentRemoval(t *testing.T) {
+	nc := &Conn{bw: &natsWriter{limit: 1024}}
+	sub := &Subscription{conn: nc, sid: 1}
+	nc.subs = map[int64]*Subscription{sub.sid: sub}
+
+	if err := sub.Unsubscribe(); err != nil {
+		t.Fatal(err)
+	}
+	// A second caller already passed the closed check in Unsubscribe
+	// before the first removed the subscription.
+	if err := nc.unsubscribe(sub, 0, false); err != ErrBadSubscription {
+		t.Fatalf("Expected ErrBadSubscription after concurrent removal, got %v", err)
+	}
+}
+
 func TestClosedHandlerSetAfterAsyncSubClosed(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

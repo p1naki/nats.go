@@ -81,8 +81,15 @@ func TestParseNum(t *testing.T) {
 	}
 }
 
+func BenchmarkParseNum(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		ParseNum("1798347722896199980")
+	}
+}
+
 func FuzzParseNum(f *testing.F) {
-	testcases := []string{"191817", " ", "-123", "abc"}
+	testcases := []string{"191817", " ", "-123", "abc", "1/2", "1\xff2"}
 	for _, tc := range testcases {
 		f.Add(tc)
 	}
@@ -184,6 +191,22 @@ func TestGetMetadataFields(t *testing.T) {
 			t.Fatalf("Expected no allocations; got: %v", allocs)
 		}
 	})
+}
+
+func BenchmarkGetMetadataFields(b *testing.B) {
+	for _, tc := range []struct{ name, subject string }{
+		{"v1", "$JS.ACK.KV_TEST.consumer.1.25323.14825.1798347722896199980.1234"},
+		{"v2", "$JS.ACK._.hash.KV_TEST.consumer.1.25323.14825.1798347722896199980.1234.token"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := GetMetadataFields(tc.subject); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 // sliceMetadataFields is the previous, slice based GetMetadataFields.

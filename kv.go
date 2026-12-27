@@ -978,28 +978,38 @@ type keyLister struct {
 	keys    chan string
 }
 
+// sendKV checks for cancellation before sending buffered updates. Only
+// wait on both channels when the receiver can't keep up.
+func sendKV[T any](out chan<- T, value T, done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return false
+	default:
+	}
+	select {
+	case out <- value:
+		return true
+	default:
+	}
+	select {
+	case out <- value:
+		return true
+	case <-done:
+		return false
+	}
+}
+
 // ListKeys will return all keys.
 // Note: On buckets with a large number of keys and frequent writes,
 // duplicate keys may be reported during listing.
 func (kv *kvs) ListKeys(opts ...WatchOpt) (KeyLister, error) {
 	opts = append(opts, IgnoreDeletes(), MetaOnly())
-	watcher, err := kv.WatchAll(opts...)
+	keys := make(chan string, 256)
+	watcher, err := kv.watchFiltered([]string{AllKeys}, keys, opts...)
 	if err != nil {
 		return nil, err
 	}
-	kl := &keyLister{watcher: watcher, keys: make(chan string, 256)}
-
-	go func() {
-		defer close(kl.keys)
-		defer watcher.Stop()
-		for entry := range watcher.Updates() {
-			if entry == nil {
-				return
-			}
-			kl.keys <- entry.Key()
-		}
-	}()
-	return kl, nil
+	return &keyLister{watcher: watcher, keys: keys}, nil
 }
 
 func (kl *keyLister) Keys() <-chan string {
@@ -1045,6 +1055,7 @@ type watcher struct {
 	initPending   uint64
 	received      uint64
 	ctx           context.Context
+	cancel        context.CancelFunc
 	initDoneTimer *time.Timer
 	errCh         chan error
 }
@@ -1070,6 +1081,7 @@ func (w *watcher) Stop() error {
 	if w == nil {
 		return nil
 	}
+	w.cancel()
 	return w.sub.Unsubscribe()
 }
 
@@ -1089,6 +1101,12 @@ func (kv *kvs) WatchAll(opts ...WatchOpt) (KeyWatcher, error) {
 }
 
 func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error) {
+	return kv.watchFiltered(keys, nil, opts...)
+}
+
+// ListKeys supplies keyCh to receive keys directly, without allocating
+// entries or forwarding them through a second channel.
+func (kv *kvs) watchFiltered(keys []string, keyCh chan string, opts ...WatchOpt) (KeyWatcher, error) {
 	for _, key := range keys {
 		if !searchKeyValid(key) {
 			return nil, fmt.Errorf("%w: %s", ErrInvalidKey, "key cannot be empty and must be a valid NATS subject")
@@ -1121,11 +1139,33 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 		keys = []string{b.String()}
 	}
 
-	// We will block below on placing items on the chan. That is by design.
+	// Stop and context cancellation must unblock a send even when nobody
+	// is reading the output channel.
+	ctx := o.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := ctx.Done()
 	w := &watcher{
-		updates: make(chan KeyValueEntry, 256),
-		ctx:     o.ctx,
-		errCh:   make(chan error, 1),
+		ctx:    o.ctx,
+		cancel: cancel,
+		errCh:  make(chan error, 1),
+	}
+
+	if keyCh == nil {
+		w.updates = make(chan KeyValueEntry, 256)
+	}
+
+	// A listing ends with the initial snapshot. Unsubscribe outside the
+	// callback so deleting the consumer doesn't block message delivery.
+	finishInit := func() {
+		w.initDone = true
+		if keyCh != nil {
+			go w.Stop()
+		} else {
+			sendKV(w.updates, nil, done)
+		}
 	}
 
 	update := func(m *Msg) {
@@ -1150,7 +1190,15 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 		delta := parser.ParseNum(tokens[parser.AckNumPendingTokenPos])
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		if !o.ignoreDeletes || (op != KeyValueDelete && op != KeyValuePurge) {
+		if keyCh != nil {
+			// More messages may be queued when the listing finishes.
+			if w.initDone && !o.updatesOnly {
+				return
+			}
+			if op == KeyValuePut && !sendKV(keyCh, subj, done) {
+				return
+			}
+		} else if !o.ignoreDeletes || (op != KeyValueDelete && op != KeyValuePurge) {
 			entry := &kve{
 				bucket:   kv.name,
 				key:      subj,
@@ -1160,7 +1208,9 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 				delta:    delta,
 				op:       op,
 			}
-			w.updates <- entry
+			if !sendKV[KeyValueEntry](w.updates, entry, done) {
+				return
+			}
 		}
 		// Check if done and initial values.
 		// Skip if UpdatesOnly() is set, since there will never be updates initially.
@@ -1173,8 +1223,7 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 				if w.initDoneTimer != nil {
 					w.initDoneTimer.Stop()
 				}
-				w.initDone = true
-				w.updates <- nil
+				finishInit()
 			} else if w.initDoneTimer != nil {
 				w.initDoneTimer.Reset(kv.js.opts.wait)
 			}
@@ -1209,8 +1258,10 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 		sub, err = kv.js.Subscribe("", update, subOpts...)
 	}
 	if err != nil {
+		cancel()
 		return nil, err
 	}
+	w.sub = sub
 	sub.mu.Lock()
 	// If there were no pending messages at the time of the creation
 	// of the consumer, send the marker.
@@ -1218,8 +1269,7 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 	if !o.updatesOnly {
 		if sub.jsi != nil {
 			if sub.jsi.pending == 0 {
-				w.initDone = true
-				w.updates <- nil
+				finishInit()
 			} else {
 				w.initPending = sub.jsi.pending
 				// Set a timer to send the marker if we do not get any messages.
@@ -1227,12 +1277,11 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 					w.mu.Lock()
 					defer w.mu.Unlock()
 					if !w.initDone {
-						w.initDone = true
 						select {
 						case w.errCh <- ErrKeyWatcherTimeout:
 						default:
 						}
-						w.updates <- nil
+						finishInit()
 					}
 				})
 			}
@@ -1245,16 +1294,21 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 
 	// Set us up to close when the waitForMessages func returns.
 	sub.SetClosedHandler(func(_ string) {
+		cancel()
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		if w.initDoneTimer != nil {
 			w.initDoneTimer.Stop()
 		}
-		close(w.updates)
+		w.initDone = true
+		if keyCh != nil {
+			close(keyCh)
+		} else {
+			close(w.updates)
+		}
 		close(w.errCh)
 	})
 
-	w.sub = sub
 	return w, nil
 }
 

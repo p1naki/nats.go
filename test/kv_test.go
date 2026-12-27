@@ -947,6 +947,19 @@ func TestKeyValueListKeys(t *testing.T) {
 		kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "KVS", History: 2})
 		expectOk(t, err)
 
+		t.Run("empty snapshot", func(t *testing.T) {
+			lister, err := kv.ListKeys()
+			expectOk(t, err)
+			select {
+			case key, ok := <-lister.Keys():
+				if ok {
+					t.Fatalf("Unexpected key %q", key)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Empty listing did not finish")
+			}
+		})
+
 		put := func(key, value string) {
 			t.Helper()
 			_, err := kv.Put(key, []byte(value))
@@ -1055,6 +1068,22 @@ func TestKeyValueListKeys(t *testing.T) {
 
 			if len(keyList) != 1 {
 				t.Fatalf("Expected 1 key after completion check, got %d", len(keyList))
+			}
+		})
+
+		t.Run("updates only", func(t *testing.T) {
+			lister, err := kv.ListKeys(nats.UpdatesOnly())
+			expectOk(t, err)
+			defer lister.Stop()
+			_, err = kv.PutString("new", "value")
+			expectOk(t, err)
+			select {
+			case key := <-lister.Keys():
+				if key != "new" {
+					t.Fatalf("Expected new key, got %q", key)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Did not receive new key")
 			}
 		})
 	})
@@ -1958,6 +1987,118 @@ func TestListKeysFromPurgedStream(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestKeyValueStopWithFullBuffer(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+		expectOk(t, err)
+		kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "STOP"})
+		expectOk(t, err)
+
+		// The first 256 keys fill a watcher's buffer exactly, blocking its
+		// initial marker. All 600 overflow both WatchAll and ListKeys.
+		for i := range 600 {
+			prefix := "first"
+			if i >= 256 {
+				prefix = "rest"
+			}
+			_, err := kv.PutString(fmt.Sprintf("%s.%d", prefix, i), "v")
+			expectOk(t, err)
+		}
+		for _, method := range []string{"WatchAll", "Watch", "ListKeys"} {
+			for _, action := range []string{"Stop", "Cancel"} {
+				t.Run(method+"/"+action, func(t *testing.T) {
+					var opts []nats.WatchOpt
+					var cancel context.CancelFunc
+					if action == "Cancel" {
+						ctx, cancelCtx := context.WithCancel(context.Background())
+						defer cancelCtx()
+						cancel = cancelCtx
+						opts = append(opts, nats.Context(ctx))
+					}
+					switch method {
+					case "WatchAll":
+						w, err := kv.WatchAll(opts...)
+						expectOk(t, err)
+						checkKVStop(t, w.Updates(), w.Error(), w.Stop, cancel)
+					case "Watch":
+						w, err := kv.Watch("first.*", opts...)
+						expectOk(t, err)
+						checkKVStop(t, w.Updates(), w.Error(), w.Stop, cancel)
+					case "ListKeys":
+						kl, err := kv.ListKeys(opts...)
+						expectOk(t, err)
+						checkKVStop(t, kl.Keys(), kl.Error(), kl.Stop, cancel)
+					}
+				})
+			}
+		}
+	})
+}
+
+func checkKVStop[T any](t *testing.T, out <-chan T, errs <-chan error, stop func() error, cancel context.CancelFunc) {
+	t.Helper()
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if len(out) != cap(out) {
+			return errors.New("channel is not full")
+		}
+		return nil
+	})
+	if cancel != nil {
+		cancel()
+	} else {
+		// Only the caller that removes the subscription may delete the consumer.
+		const callers = 8
+		start := make(chan struct{})
+		results := make(chan error, callers)
+		for range callers {
+			go func() {
+				<-start
+				results <- stop()
+			}()
+		}
+		close(start)
+		timeout := time.After(5 * time.Second)
+		var stopped int
+		for range callers {
+			select {
+			case err := <-results:
+				if err == nil {
+					stopped++
+				} else {
+					expectErr(t, err, nats.ErrBadSubscription)
+				}
+			case <-timeout:
+				t.Fatal("Concurrent Stop calls did not return")
+			}
+		}
+		if stopped != 1 {
+			t.Fatalf("Expected one successful Stop, got %d", stopped)
+		}
+		expectErr(t, stop(), nats.ErrBadSubscription)
+	}
+	// Closing Error requires the subscription callback to return. Reading
+	// the output first could unblock a stuck sender and hide the leak.
+	select {
+	case err, ok := <-errs:
+		if ok {
+			t.Fatalf("Unexpected watcher error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Watcher did not stop with a full buffer")
+	}
+	for range cap(out) {
+		<-out
+	}
+	select {
+	case _, ok := <-out:
+		if ok {
+			t.Fatal("Received an extra value after stopping")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Output channel did not close")
+	}
 }
 
 func TestKeyValueWatcherStopTimer(t *testing.T) {

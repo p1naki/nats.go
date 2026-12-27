@@ -5855,8 +5855,13 @@ func (nc *Conn) unsubscribe(sub *Subscription, max int, drainMode bool) error {
 	nc.subsMu.RLock()
 	s := nc.subs[sub.sid]
 	nc.subsMu.RUnlock()
-	// Already unsubscribed
 	if s == nil {
+		// Concurrent Unsubscribe calls can both pass the closed check.
+		// Only the caller that removed the subscription should proceed
+		// to delete its JetStream consumer.
+		if max == 0 && !drainMode {
+			return ErrBadSubscription
+		}
 		return nil
 	}
 

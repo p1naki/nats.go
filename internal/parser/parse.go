@@ -38,27 +38,17 @@ var ErrInvalidSubjectFormat = errors.New("invalid format of ACK subject")
 // Quick parser for positive numbers in ack reply encoding.
 // NOTE: This parser does not detect uint64 overflow
 func ParseNum(d string) (n uint64) {
-	if len(d) == 0 {
-		return 0
-	}
-
-	// ASCII numbers 0-9
-	const (
-		asciiZero = 48
-		asciiNine = 57
-	)
-
-	for _, dec := range d {
-		if dec < asciiZero || dec > asciiNine {
+	for i := 0; i < len(d); i++ {
+		digit := d[i] - '0'
+		if digit > 9 {
 			return 0
 		}
-		n = n*10 + uint64(dec) - asciiZero
+		n = n*10 + uint64(digit)
 	}
 	return
 }
 
-func GetMetadataFields(subject string) ([AckNumPendingTokenPos + 1]string, error) {
-	var tokens [AckNumPendingTokenPos + 1]string
+func GetMetadataFields(subject string) (tokens [AckNumPendingTokenPos + 1]string, err error) {
 	//
 	// Newer server will include the domain name and account hash in the subject,
 	// and a token at the end.
@@ -78,15 +68,17 @@ func GetMetadataFields(subject string) ([AckNumPendingTokenPos + 1]string, error
 	if tokensLen < v1TokenCounts || (tokensLen > v1TokenCounts && tokensLen < v2TokenCounts-1) {
 		return tokens, ErrInvalidSubjectFormat
 	}
-	if !strings.HasPrefix(subject, "$JS.ACK.") {
+	subject, ok := strings.CutPrefix(subject, "$JS.ACK.")
+	if !ok {
 		return tokens, fmt.Errorf("%w: subject should start with $JS.ACK", ErrInvalidSubjectFormat)
 	}
-	for i := range tokens {
-		// For v1 style, leave the domain and hash tokens empty so that the
-		// rest of the library references known fields at a constant location.
-		if tokensLen == v1TokenCounts && (i == AckDomainTokenPos || i == AckAccHashTokenPos) {
-			continue
-		}
+	tokens[0], tokens[1] = "$JS", "ACK"
+	// V1 has no domain or account hash. Leave those slots empty.
+	start := AckDomainTokenPos
+	if tokensLen == v1TokenCounts {
+		start = AckStreamTokenPos
+	}
+	for i := start; i < len(tokens); i++ {
 		tokens[i], subject, _ = strings.Cut(subject, ".")
 	}
 	// If domain is "_", replace with empty value.
